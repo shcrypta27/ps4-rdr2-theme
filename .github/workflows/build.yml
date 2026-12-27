@@ -11,6 +11,12 @@ env:
   TITLE_ID: CUSA00000
   TITLE: RDR2 Campfire Theme
   LIBORBIS_COMMIT: 643477263b2644e0803e0f58b8726ea4e3f3b7d4
+  # MIT-licensed encoders for DDS, RAF scene, plane model and VAG
+  THEME_LIB_COMMIT: aa595aa6cda8e906c7f21086b829a6b23223784e
+  # Console limits: at most 48 frames AND 6 MiB of .dds (640x360 fits 48)
+  ANIM_FRAMES: "45"
+  ANIM_WIDTH: "640"
+  ANIM_HEIGHT: "360"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
 
@@ -36,7 +42,15 @@ jobs:
           python-version: '3.12'
 
       - name: Install Pillow
-        run: python3 -m pip install --disable-pip-version-check pillow
+        run: python3 -m pip install --disable-pip-version-check pillow numpy
+
+      - name: Fetch theme encoders
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/themelib
+          git clone https://github.com/czarsazevedo-gif/czar-ps4-theme-studio.git /tmp/themelib
+          git -C /tmp/themelib checkout --quiet "$THEME_LIB_COMMIT"
+          test -f /tmp/themelib/app/raf.py
 
       - name: Clone, patch and build PkgTool
         run: |
@@ -93,10 +107,66 @@ jobs:
               # Crop to the target ratio instead of stretching
               ImageOps.fit(src, size, Image.Resampling.LANCZOS).convert(mode).save(out)
 
-          render("texture/background/homescreen.png", (1920, 1080))
-          render("texture/background/functionscreen.png", (1920, 1080))
           render("texture/preview.png", (740, 416))
           render("sce_sys/icon0.png", (512, 512), "RGB")
+
+          sys.path.insert(0, "/tmp/themelib")
+          import numpy as np
+          from app import dxt1, mdx, raf, vag
+
+          # ---- animated background (scene/background.raf) ----
+          count = min(int(os.environ["ANIM_FRAMES"]), len(frames))
+          size = (int(os.environ["ANIM_WIDTH"]), int(os.environ["ANIM_HEIGHT"]))
+          chosen = [frames[i * len(frames) // count] for i in range(count)]
+          wait = round(len(frames) * 0.06 / count, 3)   # keep the GIF's speed
+          raf_dir = Path("theme/scene/background.raf")
+          raf_dir.mkdir(parents=True, exist_ok=True)
+          names, total = [], 0
+          for i, f in enumerate(chosen):
+              img = ImageOps.fit(Image.open(f).convert("RGB"), size, Image.Resampling.LANCZOS)
+              blob = dxt1.encode_dds(np.array(img.convert("RGBA")))
+              names.append(f"{i:02d}.dds")
+              (raf_dir / names[-1]).write_bytes(blob)
+              total += len(blob)
+          if count > 48 or total > 6 * 1024 * 1024:
+              sys.exit(f"Animation too big: {count} frames, {total} bytes")
+          half_w, half_h = raf.plane_half_size()
+          (raf_dir / "plane.mdx").write_bytes(
+              mdx.quad_model(node_name=raf.MODEL_ID, half_w=half_w, half_h=half_h))
+          (raf_dir / "index.xml").write_text(
+              raf.build_scene(names, wait), encoding="utf-8", newline="\n")
+          print(f"Animation: {count} frames, wait {wait}s, {total} bytes")
+
+          # ---- menu sound effects (generated, so no copyrighted audio) ----
+          rate = 48000
+          rng = np.random.default_rng(7)
+
+          def tone(freqs, dur, decay, noise=0.0):
+              t = np.arange(int(rate * dur)) / rate
+              wave = sum(np.sin(2 * np.pi * f * t) for f in freqs) / len(freqs)
+              wave = wave + noise * rng.uniform(-1, 1, t.size) * np.exp(-t * decay * 3)
+              env = np.minimum(t / 0.002, 1) * np.exp(-t * decay)
+              env *= np.minimum((dur - t) / 0.005, 1)
+              return (np.clip(wave * env, -1, 1) * 18000).astype(np.int16)
+
+          sounds = {
+              "se_cursor": tone([420, 1130], 0.07, 60, noise=0.6),     # wooden tick
+              "se_decide": np.concatenate([tone([523, 1046], 0.07, 25),
+                                           tone([784, 1568], 0.22, 14)]),
+              "se_cancel": np.concatenate([tone([440, 880], 0.07, 25),
+                                           tone([294, 588], 0.20, 16)]),
+          }
+          Path("theme/sound").mkdir(parents=True, exist_ok=True)
+          for name, pcm in sounds.items():
+              Path(f"theme/sound/{name}.vag").write_bytes(vag.encode(pcm, rate, name))
+
+          # ---- background music: only if you add sound/bgm_home.at9 to the repo ----
+          bgm = Path("sound/bgm_home.at9")
+          has_bgm = bgm.is_file()
+          if has_bgm:
+              Path("theme/sound/bgm_home.at9").write_bytes(bgm.read_bytes())
+          else:
+              print("::warning::No sound/bgm_home.at9 in the repo: theme has no background music")
 
           xml = """<?xml version="1.0" encoding="utf-8"?>
           <theme>
@@ -109,19 +179,15 @@ jobs:
               <homescreen-dimmer>#00FFFFFF</homescreen-dimmer>
               <functionscreen-dimmer>#00FFFFFF</functionscreen-dimmer>
               <titlename-dimmer>#00FFFFFF</titlename-dimmer>
-              <homebgm-enable>False</homebgm-enable>
+              <homebgm-enable>BGM_ENABLED</homebgm-enable>
           </theme>
           """
-          Path("theme/theme.xml").write_text(xml, encoding="utf-8", newline="\n")
+          Path("theme/theme.xml").write_text(xml.replace("BGM_ENABLED", str(has_bgm)), encoding="utf-8", newline="\n")
 
-          files = [
-              "sce_sys/param.sfo",
-              "sce_sys/icon0.png",
-              "theme.xml",
-              "texture/background/homescreen.png",
-              "texture/background/functionscreen.png",
-              "texture/preview.png",
-          ]
+          files = sorted(
+              p.relative_to("theme").as_posix()
+              for p in Path("theme").rglob("*") if p.is_file())
+          files.append("sce_sys/param.sfo")   # created in the next step
           entries = "\n".join(
               f'    <file targ_path="{f}" orig_path="{f}"/>' for f in files)
           gp4 = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -136,9 +202,11 @@ jobs:
             </files>
             <rootdir>
               <dir targ_name="sce_sys"/>
-              <dir targ_name="texture">
-                <dir targ_name="background"/>
+              <dir targ_name="scene">
+                <dir targ_name="background.raf"/>
               </dir>
+              <dir targ_name="sound"/>
+              <dir targ_name="texture"/>
             </rootdir>
           </psproject>
           """
@@ -166,12 +234,13 @@ jobs:
       - name: Verify input files
         run: |
           set -euo pipefail
-          for f in sce_sys/param.sfo sce_sys/icon0.png theme.xml \
-                   texture/background/homescreen.png \
-                   texture/background/functionscreen.png texture/preview.png; do
+          for f in sce_sys/param.sfo sce_sys/icon0.png theme.xml texture/preview.png \
+                   scene/background.raf/index.xml scene/background.raf/plane.mdx \
+                   scene/background.raf/00.dds sound/se_cursor.vag \
+                   sound/se_decide.vag sound/se_cancel.vag; do
             test -s "theme/$f" || { echo "::error::Missing or empty: theme/$f"; exit 1; }
           done
-          ls -lh theme/ theme/sce_sys/ theme/texture/ theme/texture/background/
+          ls -lhR theme/
 
       - name: Build and validate PKG
         run: |
