@@ -53,12 +53,15 @@ jobs:
           }
           Expand-Archive -LiteralPath $archive -DestinationPath $vendorDir -Force
 
-          # The archive's directory layout can vary; locate the executable
-          # recursively and retain adjacent runtime DLLs in its original folder.
-          $matches = @(Get-ChildItem -LiteralPath $vendorDir -Filter "at9tool.exe" -File -Recurse)
+          # The official archive names the executable PS4_at9tool.exe.
+          # Accept that name and the shorter at9tool.exe alias, case-insensitively.
+          # Keep the executable in its extracted folder so adjacent runtime DLLs
+          # remain discoverable by Windows when the encoder is launched.
+          $matches = @(Get-ChildItem -LiteralPath $vendorDir -File -Recurse |
+            Where-Object { $_.Name -match '^(?i:PS4_)?at9tool\.exe$' })
           if ($matches.Count -ne 1) {
             $listing = (Get-ChildItem -LiteralPath $vendorDir -Recurse -File | Select-Object -ExpandProperty FullName) -join "`n"
-            throw "Expected exactly one at9tool.exe in PS4_at9tool.zip; found $($matches.Count). Extracted files:`n$listing"
+            throw "Expected one PS4_at9tool.exe or at9tool.exe in PS4_at9tool.zip; found $($matches.Count). Extracted files:`n$listing"
           }
           $tool = $matches[0].FullName
           if ((Get-Item -LiteralPath $tool).Length -lt 4096) {
