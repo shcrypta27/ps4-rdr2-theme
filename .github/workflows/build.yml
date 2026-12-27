@@ -1,73 +1,200 @@
-name: Build
-on: [workflow_dispatch]
+name: Build PS4 RDR2 Theme PKG
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CONTENT_ID: UP9000-CUSA00000_00-RDR2CAMPFIRE0001
+  TITLE_ID: CUSA00000
+  TITLE: RDR2 Campfire Theme
+  LIBORBIS_COMMIT: 643477263b2644e0803e0f58b8726ea4e3f3b7d4
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Build PKG
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Pillow
+        run: python3 -m pip install --disable-pip-version-check pillow
+
+      - name: Clone, patch and build PkgTool
         run: |
-          pip install pillow
-          
-          # 1. Download en bouw LibOrbisPkg met schuine streep
-          USER="maxton"
-          PROJECT="LibOrbisPkg"
-          git clone "https://github.com{USER}/${PROJECT}.git" /tmp/LibOrbisPkg
-          dotnet build /tmp/LibOrbisPkg/PkgTool/PkgTool.csproj -c Release -o /tmp/pkgtool
-          
-          # Zoek automatisch de juiste DLL (PkgTool.dll of PkgTool.Core.dll)
-          PKGTOOL=$(find /tmp/pkgtool -name "PkgTool*.dll" | head -n 1)
+          set -euo pipefail
+          rm -rf /tmp/LibOrbisPkg /tmp/pkgtool
+          git clone https://github.com/maxton/LibOrbisPkg.git /tmp/LibOrbisPkg
+          git -C /tmp/LibOrbisPkg checkout --quiet "$LIBORBIS_COMMIT"
+          test -f /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj
 
-          # 2. Maak mappen en verwerk afbeeldingen
-          mkdir -p theme/sce_sys theme/texture
-          python3 -c '
-          import glob
-          from PIL import Image
-          files = sorted(glob.glob("[1-4]/*.png"))
-          img = Image.open(files[0]).convert("RGB")
-          img.resize((1920, 1080)).save("theme/texture/home_bg.png")
-          img.resize((740, 416)).save("theme/texture/preview.png")
-          img.resize((512, 512)).save("theme/sce_sys/icon0.png")
-          '
+          # Stock PkgTool refuses theme projects and never sets the theme tag in the PKG header
+          cd /tmp/LibOrbisPkg/LibOrbisPkg
+          sed -i '/checkPkgVolumeType(Gp4Project/,/Unsupported PKG volume type/ s/case VolumeType\.pkg_ps4_app:/case VolumeType.pkg_ps4_theme:\n        case VolumeType.pkg_ps4_app:/' GP4/Gp4Validator.cs
+          sed -i 's/iro_tag = IROTag\.None,/iro_tag = volType == GP4.VolumeType.pkg_ps4_theme ? IROTag.SS_THEME : IROTag.None,/' PKG/PkgBuilder.cs
+          test "$(git diff --numstat | wc -l)" -eq 2
 
-          # 3. Maak theme.xml
-          cat << 'EOF' > theme/theme.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <theme format-version="01.00">
-            <property>
-              <content-ver>01.00</content-ver>
-              <title-name>RDR2 Campfire Theme</title-name>
-              <provider-name>Custom</provider-name>
-              <home-bg-file-path>texture/home_bg.png</home-bg-file-path>
-              <preview-file-path>texture/preview.png</preview-file-path>
-              <font-color>FFFFFFFF</font-color>
-              <font-shadow>true</font-shadow>
-              <system-color>red</system-color>
-            </property>
+          # netcoreapp3.0 is end of life: retarget both SDK projects to .NET 8
+          sed -i "s|<TargetFramework>netcoreapp3.0</TargetFramework>|<TargetFramework>net8.0</TargetFramework>|" \
+            ../LibOrbisPkg.Core/LibOrbisPkg.Core.csproj ../PkgTool.Core/PkgTool.Core.csproj
+          grep -q net8.0 ../LibOrbisPkg.Core/LibOrbisPkg.Core.csproj
+          grep -q net8.0 ../PkgTool.Core/PkgTool.Core.csproj
+
+          # PkgTool.Core is the SDK-style project that builds on Linux
+          dotnet build /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj \
+            -c Release -o /tmp/pkgtool
+
+          PKGTOOL=$(find /tmp/pkgtool -maxdepth 1 -name "PkgTool*.dll" | head -n 1)
+          test -n "$PKGTOOL"
+          echo "PKGTOOL=$PKGTOOL" >> "$GITHUB_ENV"
+
+      - name: Create images, theme.xml and GP4 project
+        run: |
+          set -euo pipefail
+          rm -rf theme out
+          python3 - << 'EOF'
+          import glob, sys, time
+          from pathlib import Path
+          from PIL import Image, ImageOps
+          import os
+
+          frames = sorted(glob.glob("[1-4]/frame_*.png"),
+                          key=lambda p: int(Path(p).name.split("_")[1]))
+          if not frames:
+              sys.exit("No frames found in folders 1-4")
+          pick = next((f for f in frames if Path(f).name.startswith("frame_45_")),
+                      frames[len(frames) // 2])
+          print("Using", pick)
+
+          src = Image.open(pick).convert("RGBA")
+          src = Image.alpha_composite(Image.new("RGBA", src.size, "black"), src)
+
+          def render(path, size, mode="RGBA"):
+              out = Path("theme") / path
+              out.parent.mkdir(parents=True, exist_ok=True)
+              # Crop to the target ratio instead of stretching
+              ImageOps.fit(src, size, Image.Resampling.LANCZOS).convert(mode).save(out)
+
+          render("texture/background/homescreen.png", (1920, 1080))
+          render("texture/background/functionscreen.png", (1920, 1080))
+          render("texture/preview.png", (740, 416))
+          render("sce_sys/icon0.png", (512, 512), "RGB")
+
+          xml = """<?xml version="1.0" encoding="utf-8"?>
+          <theme>
+              <format-version>4.0</format-version>
+              <themecolor>2</themecolor>
+              <label>RDR2-Campfire</label>
+              <fontcolor>#FFFFFFFF</fontcolor>
+              <fontshadowcolor>#FF000000</fontshadowcolor>
+              <focuscolor>#FFFF5A36</focuscolor>
+              <homescreen-dimmer>#00FFFFFF</homescreen-dimmer>
+              <functionscreen-dimmer>#00FFFFFF</functionscreen-dimmer>
+              <titlename-dimmer>#00FFFFFF</titlename-dimmer>
+              <homebgm-enable>False</homebgm-enable>
           </theme>
+          """
+          Path("theme/theme.xml").write_text(xml, encoding="utf-8", newline="\n")
+
+          files = [
+              "sce_sys/param.sfo",
+              "sce_sys/icon0.png",
+              "theme.xml",
+              "texture/background/homescreen.png",
+              "texture/background/functionscreen.png",
+              "texture/preview.png",
+          ]
+          entries = "\n".join(
+              f'    <file targ_path="{f}" orig_path="{f}"/>' for f in files)
+          gp4 = f"""<?xml version="1.0" encoding="utf-8"?>
+          <psproject fmt="gp4" version="1000">
+            <volume>
+              <volume_type>pkg_ps4_theme</volume_type>
+              <volume_ts>{time.strftime("%Y-%m-%d %H:%M:%S")}</volume_ts>
+              <package content_id="{os.environ['CONTENT_ID']}" passcode="{'0' * 32}" entitlement_key="{'0' * 32}"/>
+            </volume>
+            <files img_no="0">
+          {entries}
+            </files>
+            <rootdir>
+              <dir targ_name="sce_sys"/>
+              <dir targ_name="texture">
+                <dir targ_name="background"/>
+              </dir>
+            </rootdir>
+          </psproject>
+          """
+          Path("theme/theme.gp4").write_text(gp4, encoding="utf-8", newline="\n")
           EOF
 
-          # 4. Maak param.sfo en bouw de PKG
-          dotnet "$PKGTOOL" sfo_new theme/sce_sys/param.sfo
-          dotnet "$PKGTOOL" sfo_setentry theme/sce_sys/param.sfo CATEGORY --type Utf8 --value gd
-          dotnet "$PKGTOOL" sfo_setentry theme/sce_sys/param.sfo CONTENT_ID --type Utf8 --value UP9000-RDR2CAMPF_00-CUSTOMTHEME00001
-          dotnet "$PKGTOOL" sfo_setentry theme/sce_sys/param.sfo TITLE --type Utf8 --value "RDR2 Campfire Theme"
-          dotnet "$PKGTOOL" sfo_setentry theme/sce_sys/param.sfo VERSION --type Utf8 --value 01.00
+      - name: Create param.sfo
+        run: |
+          set -euo pipefail
+          SFO=theme/sce_sys/param.sfo
+          dotnet "$PKGTOOL" sfo_new "$SFO"
+          text() { dotnet "$PKGTOOL" sfo_setentry "$SFO" "$1" --type utf8 --maxsize "$2" --value "$3"; }
+          int()  { dotnet "$PKGTOOL" sfo_setentry "$SFO" "$1" --type integer --value "$2"; }
+          int  ATTRIBUTE 0
+          text CATEGORY 4 ac
+          text CONTENT_ID 48 "$CONTENT_ID"
+          text CONTENT_VER 8 01.00
+          text FORMAT 4 obs
+          int  IRO_TAG 2
+          text TITLE 128 "$TITLE"
+          text TITLE_ID 12 "$TITLE_ID"
+          text VERSION 8 01.00
+          dotnet "$PKGTOOL" sfo_listentries "$SFO"
 
-          dotnet "$PKGTOOL" gp4_new project.gp4 --content-id UP9000-RDR2CAMPF_00-CUSTOMTHEME00001 --volume-type pkg_ps4_theme
-          dotnet "$PKGTOOL" gp4_add project.gp4 theme/sce_sys/param.sfo sce_sys/param.sfo
-          dotnet "$PKGTOOL" gp4_add project.gp4 theme/sce_sys/icon0.png sce_sys/icon0.png
-          dotnet "$PKGTOOL" gp4_add project.gp4 theme/theme.xml theme.xml
-          dotnet "$PKGTOOL" gp4_add project.gp4 theme/texture/home_bg.png texture/home_bg.png
-          dotnet "$PKGTOOL" gp4_add project.gp4 theme/texture/preview.png texture/preview.png
-          dotnet "$PKGTOOL" pkg_build project.gp4 .
+      - name: Verify input files
+        run: |
+          set -euo pipefail
+          for f in sce_sys/param.sfo sce_sys/icon0.png theme.xml \
+                   texture/background/homescreen.png \
+                   texture/background/functionscreen.png texture/preview.png; do
+            test -s "theme/$f" || { echo "::error::Missing or empty: theme/$f"; exit 1; }
+          done
+          ls -lh theme/ theme/sce_sys/ theme/texture/ theme/texture/background/
 
-      - uses: actions/upload-artifact@v4
+      - name: Build and validate PKG
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          dotnet "$PKGTOOL" pkg_build "$PWD/theme/theme.gp4" "$PWD/out" | tee build.log
+          if grep -qE "FATAL ERROR|WARNING|Command line error" build.log; then
+            echo "::error::PkgTool reported a problem"; exit 1
+          fi
+          PKG="out/$CONTENT_ID.pkg"
+          test -s "$PKG"
+          dotnet "$PKGTOOL" pkg_validate "$PKG" | tee validate.log
+          grep -q "^\[OK\]" validate.log
+          if grep -q "^\[ERROR\]" validate.log; then
+            echo "::error::PKG validation failed"; exit 1
+          fi
+          # Theme tag (big-endian 2) at header offset 0x98
+          test "$(od -An -tx1 -j 152 -N 4 "$PKG" | tr -d ' \n')" = "00000002"
+          ls -lh out/
+
+      - name: Upload PKG
+        uses: actions/upload-artifact@v4
         with:
           name: RDR2-Campfire-Theme-PKG
-          path: "*.pkg"
+          path: out/*.pkg
+          if-no-files-found: error
