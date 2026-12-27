@@ -6,26 +6,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
 
-      - name: Install tools
+      - name: Build PKG
         run: |
-          sudo apt-get update
-          sudo apt-get install -y imagemagick ffmpeg sox git
+          pip install pillow
           git clone https://github.com /tmp/LibOrbisPkg
           dotnet build /tmp/LibOrbisPkg/PkgTool/PkgTool.csproj -c Release -o /tmp/pkgtool
 
-      - name: Prepare theme files
-        run: |
-          mkdir -p theme/sce_sys theme/texture theme/sound
-          
-          first_img=$(find 1 2 3 4 -name "*.png" | sort | head -n 1)
-          convert "$first_img" -resize 1920x1080! theme/texture/home_bg.png
-          convert "$first_img" -resize 740x416! theme/texture/preview.png
-          convert "$first_img" -resize 512x512! theme/sce_sys/icon0.png
+          mkdir -p theme/sce_sys theme/texture
+
+          python3 -c '
+          import glob
+          from PIL import Image
+          files = sorted(glob.glob("[1-4]/*.png"))
+          img = Image.open(files[0]).convert("RGB")
+          img.resize((1920, 1080)).save("theme/texture/home_bg.png")
+          img.resize((740, 416)).save("theme/texture/preview.png")
+          img.resize((512, 512)).save("theme/sce_sys/icon0.png")
+          '
 
           cat << 'EOF' > theme/theme.xml
           <?xml version="1.0" encoding="utf-8"?>
