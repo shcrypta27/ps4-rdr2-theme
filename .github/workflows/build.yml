@@ -1,0 +1,14 @@
+name: Build
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p theme
+          cp 1/*.png 2/*.png 3/*.png 4/*.png theme/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mijn-thema
+          path: theme/
