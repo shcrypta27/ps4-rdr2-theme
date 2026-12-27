@@ -11,17 +11,95 @@ env:
   TITLE_ID: CUSA00000
   TITLE: RDR2 Campfire Theme
   LIBORBIS_COMMIT: 643477263b2644e0803e0f58b8726ea4e3f3b7d4
-  # MIT-licensed encoders for DDS, RAF scene, plane model and VAG
   THEME_LIB_COMMIT: aa595aa6cda8e906c7f21086b829a6b23223784e
-  # Console limits: at most 48 actors AND 6 MiB in scene/background.raf
-  ANIM_FRAMES: "45"
+  ANIM_FRAMES: "47"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
 
 jobs:
+  encode-audio:
+    name: Encode fireplace loop to ATRAC9
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install audio preparation dependencies
+        run: python -m pip install --disable-pip-version-check numpy
+
+      - name: Download Sony ATRAC9 encoder
+        run: |
+          $ErrorActionPreference = "Stop"
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/XyLe-GBP/ATRACTool/releases/tags/20210214" `
+            -Headers @{ "Accept" = "application/vnd.github+json"; "X-GitHub-Api-Version" = "2022-11-28" }
+          $asset = $release.assets |
+            Where-Object { $_.name -match '\.zip$' -and $_.name -notmatch 'Source code' } |
+            Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not locate the ATRACTool portable release ZIP."
+          }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\at9tool" | Out-Null
+          $archive = "$env:RUNNER_TEMP\at9tool\encoder.zip"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath "$env:RUNNER_TEMP\at9tool\extracted" -Force
+          $tool = Get-ChildItem "$env:RUNNER_TEMP\at9tool\extracted" -Recurse -Filter "at9tool.exe" |
+            Select-Object -First 1
+          if (-not $tool) {
+            throw "The ATRACTool release did not contain at9tool.exe."
+          }
+          $toolDir = $tool.Directory.FullName
+          "AT9TOOL=$($tool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AT9TOOL_DIR=$toolDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Found ATRAC9 encoder: $($tool.FullName)"
+
+      - name: Convert and validate fireplace audio
+        run: |
+          $ErrorActionPreference = "Stop"
+          $source = "sound/fireplace_soft_loop.wav"
+          if (-not (Test-Path $source)) {
+            throw "Required source audio is missing: $source"
+          }
+          New-Item -ItemType Directory -Force -Path "sound" | Out-Null
+          $prepared = "$env:RUNNER_TEMP\fireplace_soft_loop_48k.wav"
+          python tools/prepare_audio.py $source $prepared
+          Push-Location $env:AT9TOOL_DIR
+          try {
+            & $env:AT9TOOL -e -br 144 -wholeloop $prepared "$env:GITHUB_WORKSPACE\sound\bgm_home.at9"
+            if ($LASTEXITCODE -ne 0) {
+              throw "at9tool failed with exit code $LASTEXITCODE"
+            }
+          }
+          finally {
+            Pop-Location
+          }
+          if (-not (Test-Path "sound/bgm_home.at9")) {
+            throw "ATRAC9 encoder did not create sound/bgm_home.at9"
+          }
+          python tools/validate_at9.py sound/bgm_home.at9
+
+      - name: Upload ATRAC9 music
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdr2-campfire-bgm
+          path: sound/bgm_home.at9
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    name: Build and validate PS4 theme package
+    needs: encode-audio
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -29,18 +107,42 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Download ATRAC9 music
+        uses: actions/download-artifact@v4
+        with:
+          name: rdr2-campfire-bgm
+          path: sound
+
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: "8.0.x"
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
-      - name: Install Pillow
+      - name: Install Python dependencies
         run: python3 -m pip install --disable-pip-version-check pillow numpy
+
+      - name: Validate source assets and ATRAC9
+        run: |
+          set -euo pipefail
+          test -s sound/fireplace_soft_loop.wav
+          test -s sound/bgm_home.at9
+          python3 tools/validate_at9.py sound/bgm_home.at9
+          python3 - <<'PY'
+          import wave
+          from pathlib import Path
+          with wave.open("sound/fireplace_soft_loop.wav", "rb") as wav:
+              assert wav.getnchannels() == 2, "fireplace WAV must be stereo"
+              assert wav.getsampwidth() == 2, "fireplace WAV must be 16-bit PCM"
+              assert wav.getframerate() == 48000, "fireplace WAV must be 48 kHz"
+              duration = wav.getnframes() / wav.getframerate()
+              assert 0 < duration <= 240, f"invalid BGM duration: {duration:.2f}s"
+              print(f"Source WAV: {duration:.2f}s, 48 kHz, stereo, 16-bit PCM")
+          PY
 
       - name: Fetch theme encoders
         run: |
@@ -49,6 +151,10 @@ jobs:
           git clone https://github.com/czarsazevedo-gif/czar-ps4-theme-studio.git /tmp/themelib
           git -C /tmp/themelib checkout --quiet "$THEME_LIB_COMMIT"
           test -f /tmp/themelib/app/raf.py
+          test -f /tmp/themelib/app/dxt1.py
+          test -f /tmp/themelib/app/mdx.py
+          test -f /tmp/themelib/app/vag.py
+          echo "THEME_LIB=/tmp/themelib" >> "$GITHUB_ENV"
 
       - name: Clone, patch and build PkgTool
         run: |
@@ -58,19 +164,16 @@ jobs:
           git -C /tmp/LibOrbisPkg checkout --quiet "$LIBORBIS_COMMIT"
           test -f /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj
 
-          # Stock PkgTool refuses theme projects and never sets the theme tag in the PKG header
           cd /tmp/LibOrbisPkg/LibOrbisPkg
           sed -i '/checkPkgVolumeType(Gp4Project/,/Unsupported PKG volume type/ s/case VolumeType\.pkg_ps4_app:/case VolumeType.pkg_ps4_theme:\n        case VolumeType.pkg_ps4_app:/' GP4/Gp4Validator.cs
           sed -i 's/iro_tag = IROTag\.None,/iro_tag = volType == GP4.VolumeType.pkg_ps4_theme ? IROTag.SS_THEME : IROTag.None,/' PKG/PkgBuilder.cs
           test "$(git diff --numstat | wc -l)" -eq 2
 
-          # netcoreapp3.0 is end of life: retarget both SDK projects to .NET 8
           sed -i "s|<TargetFramework>netcoreapp3.0</TargetFramework>|<TargetFramework>net8.0</TargetFramework>|" \
             ../LibOrbisPkg.Core/LibOrbisPkg.Core.csproj ../PkgTool.Core/PkgTool.Core.csproj
           grep -q net8.0 ../LibOrbisPkg.Core/LibOrbisPkg.Core.csproj
           grep -q net8.0 ../PkgTool.Core/PkgTool.Core.csproj
 
-          # PkgTool.Core is the SDK-style project that builds on Linux
           dotnet build /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj \
             -c Release -o /tmp/pkgtool
 
@@ -78,186 +181,13 @@ jobs:
           test -n "$PKGTOOL"
           echo "PKGTOOL=$PKGTOOL" >> "$GITHUB_ENV"
 
-      - name: Create images, theme.xml and GP4 project
+      - name: Generate images, RAF scene, sounds and GP4
         run: |
           set -euo pipefail
           rm -rf theme out
-          python3 - << 'EOF'
-          import glob, struct, sys, time
-          from pathlib import Path
-          from PIL import Image, ImageOps
-          import os
-
-          frames = sorted(glob.glob("[1-4]/frame_*.png"),
-                          key=lambda p: int(Path(p).name.split("_")[1]))
-          if not frames:
-              sys.exit("No frames found in folders 1-4")
-          pick = next((f for f in frames if Path(f).name.startswith("frame_45_")),
-                      frames[len(frames) // 2])
-          print("Using", pick)
-
-          src = Image.open(pick).convert("RGBA")
-          src = Image.alpha_composite(Image.new("RGBA", src.size, "black"), src)
-
-          def render(path, size, mode="RGBA"):
-              out = Path("theme") / path
-              out.parent.mkdir(parents=True, exist_ok=True)
-              # Crop to the target ratio instead of stretching
-              ImageOps.fit(src, size, Image.Resampling.LANCZOS).convert(mode).save(out)
-
-          render("texture/preview.png", (740, 416))
-          render("sce_sys/icon0.png", (512, 512), "RGB")
-
-          sys.path.insert(0, "/tmp/themelib")
-          import numpy as np
-          from app import dxt1, mdx, raf, vag
-
-          # ---- animated background (scene/background.raf) ----
-          # Only fire and smoke move: one static 1280x720 layer plus a moving
-          # region on top, both at the full resolution of the source frames.
-          W, H = 1280, 720
-          X0, Y0, X1, Y1 = 496, 0, 880, 576
-          count = min(int(os.environ["ANIM_FRAMES"]), len(frames), 47)
-          wait = round(len(frames) * 0.06 / count, 3)   # keep the GIF's speed
-          raf_dir = Path("theme/scene/background.raf")
-          raf_dir.mkdir(parents=True, exist_ok=True)
-          full = np.stack([np.array(ImageOps.fit(Image.open(f).convert("RGB"), (W, H),
-                           Image.Resampling.LANCZOS)) for f in frames])
-          still = np.median(full, axis=0).astype(np.uint8)
-
-          def dds(rgb, name):
-              blob = dxt1.encode_dds(np.array(Image.fromarray(rgb).convert("RGBA")))
-              (raf_dir / name).write_bytes(blob)
-              return len(blob)
-
-          total = dds(still, "bg.dds")
-          # Soft edge (32 px) so the moving region has no visible seam
-          yy, xx = np.mgrid[0:Y1 - Y0, 0:X1 - X0]
-          edge = np.minimum(np.minimum(xx, X1 - X0 - 1 - xx), Y1 - Y0 - 1 - yy)
-          mask = np.clip(edge / 32, 0, 1)[..., None]
-          names = []
-          for i in range(count):
-              part = full[i * len(frames) // count, Y0:Y1, X0:X1]
-              mix = part * mask + still[Y0:Y1, X0:X1] * (1 - mask)
-              names.append(f"{i:02d}.dds")
-              total += dds(np.rint(mix).astype(np.uint8), names[-1])
-          if total > 6 * 1024 * 1024:
-              sys.exit(f"Animation too big: {total} bytes, lower ANIM_FRAMES")
-
-          half_w, half_h = raf.plane_half_size()
-          (raf_dir / "plane.mdx").write_bytes(
-              mdx.quad_model(node_name="plane", half_w=half_w, half_h=half_h))
-
-          def region_arrays(hw, hh, depth, uv):
-              left, right = (-hw + 2 * hw * x / W for x in (X0, X1))
-              top, bottom = (hh - 2 * hh * y / H for y in (Y0, Y1))
-              verts = b"".join([
-                  mdx.vertex(left, depth, top, 0, 0), mdx.vertex(left, depth, bottom, 0, 1),
-                  mdx.vertex(right, depth, bottom, 1, 1), mdx.vertex(right, depth, top, 1, 0)])
-              return mdx.Record(mdx.TAG_ARRAYS, "arrays-0",
-                                payload=struct.pack("<HHII", 0x23, 0x490, 14, 4) + verts)
-
-          mdx.quad_arrays = region_arrays
-          (raf_dir / "fire.mdx").write_bytes(
-              mdx.quad_model(node_name="fire", half_w=half_w, half_h=half_h))
-
-          scene = raf.build_scene(names, wait)
-          for i in range(count):   # frames go on the region, just in front
-              old = f'model="plane" material="f{i:02d}"'
-              alpha = 1 if i == 0 else 0
-              line = f'{old} color="1 1 1 {alpha}" position="0 0 9"'
-              assert line in scene
-              scene = scene.replace(line, line.replace(old, f'model="fire" material="f{i:02d}"')
-                                    .replace('"0 0 9"', '"0 0 9.05"'))
-          scene = scene.replace('<model id="plane" file="plane.fbx"/>',
-              '<model id="plane" file="plane.fbx"/>\n\t<model id="fire" file="fire.fbx"/>\n'
-              '\t<material id="bg" effect="pure_texture">\n\t\t<texture file="bg.dds"/>\n\t</material>')
-          scene = scene.replace('<actor id="f00" model=',
-              '<actor id="bg" model="plane" material="bg" color="1 1 1 1" position="0 0 9" '
-              'zsort="back_to_front"/>\n\t<actor id="f00" model=', 1)
-          (raf_dir / "index.xml").write_text(scene, encoding="utf-8", newline="\n")
-          print(f"Animation: {count} frames, wait {wait}s, {total} bytes")
-
-          # ---- menu sound effects (generated, so no copyrighted audio) ----
-          rate = 48000
-          rng = np.random.default_rng(7)
-
-          def tone(freqs, dur, decay, noise=0.0):
-              t = np.arange(int(rate * dur)) / rate
-              wave = sum(np.sin(2 * np.pi * f * t) for f in freqs) / len(freqs)
-              wave = wave + noise * rng.uniform(-1, 1, t.size) * np.exp(-t * decay * 3)
-              env = np.minimum(t / 0.002, 1) * np.exp(-t * decay)
-              env *= np.minimum((dur - t) / 0.005, 1)
-              return (np.clip(wave * env, -1, 1) * 18000).astype(np.int16)
-
-          sounds = {
-              "se_cursor": tone([420, 1130], 0.07, 60, noise=0.6),     # wooden tick
-              "se_decide": np.concatenate([tone([523, 1046], 0.07, 25),
-                                           tone([784, 1568], 0.22, 14)]),
-              "se_cancel": np.concatenate([tone([440, 880], 0.07, 25),
-                                           tone([294, 588], 0.20, 16)]),
-          }
-          Path("theme/sound").mkdir(parents=True, exist_ok=True)
-          for name, pcm in sounds.items():
-              data = bytearray(vag.encode(pcm, rate, name))
-              # The PS4 expects HE-VAG. Its first five predictors equal classic
-              # VAG, so only the header differs: version and channel count.
-              data[4:8] = struct.pack(">I", 0x00020001)
-              data[0x1E] = 1
-              Path(f"theme/sound/{name}.vag").write_bytes(data)
-
-          # ---- background music: only if you add sound/bgm_home.at9 to the repo ----
-          bgm = Path("sound/bgm_home.at9")
-          has_bgm = bgm.is_file()
-          if has_bgm:
-              Path("theme/sound/bgm_home.at9").write_bytes(bgm.read_bytes())
-          else:
-              print("::warning::No sound/bgm_home.at9 in the repo: theme has no background music")
-
-          xml = """<?xml version="1.0" encoding="utf-8"?>
-          <theme>
-              <format-version>4.0</format-version>
-              <themecolor>2</themecolor>
-              <label>RDR2-Campfire</label>
-              <fontcolor>#FFFFFFFF</fontcolor>
-              <fontshadowcolor>#FF000000</fontshadowcolor>
-              <focuscolor>#FFFF5A36</focuscolor>
-              <homescreen-dimmer>#00FFFFFF</homescreen-dimmer>
-              <functionscreen-dimmer>#00FFFFFF</functionscreen-dimmer>
-              <titlename-dimmer>#00FFFFFF</titlename-dimmer>
-              <homebgm-enable>BGM_ENABLED</homebgm-enable>
-          </theme>
-          """
-          Path("theme/theme.xml").write_text(xml.replace("BGM_ENABLED", str(has_bgm)), encoding="utf-8", newline="\n")
-
-          files = sorted(
-              p.relative_to("theme").as_posix()
-              for p in Path("theme").rglob("*") if p.is_file())
-          files.append("sce_sys/param.sfo")   # created in the next step
-          entries = "\n".join(
-              f'    <file targ_path="{f}" orig_path="{f}"/>' for f in files)
-          gp4 = f"""<?xml version="1.0" encoding="utf-8"?>
-          <psproject fmt="gp4" version="1000">
-            <volume>
-              <volume_type>pkg_ps4_theme</volume_type>
-              <volume_ts>{time.strftime("%Y-%m-%d %H:%M:%S")}</volume_ts>
-              <package content_id="{os.environ['CONTENT_ID']}" passcode="{'0' * 32}" entitlement_key="{'0' * 32}"/>
-            </volume>
-            <files img_no="0">
-          {entries}
-            </files>
-            <rootdir>
-              <dir targ_name="sce_sys"/>
-              <dir targ_name="scene">
-                <dir targ_name="background.raf"/>
-              </dir>
-              <dir targ_name="sound"/>
-              <dir targ_name="texture"/>
-            </rootdir>
-          </psproject>
-          """
-          Path("theme/theme.gp4").write_text(gp4, encoding="utf-8", newline="\n")
-          EOF
+          python3 tools/build_assets.py
+          test -s theme/theme.gp4
+          test -s theme/scene/background.raf/index.xml
 
       - name: Create param.sfo
         run: |
@@ -266,27 +196,44 @@ jobs:
           dotnet "$PKGTOOL" sfo_new "$SFO"
           text() { dotnet "$PKGTOOL" sfo_setentry "$SFO" "$1" --type utf8 --maxsize "$2" --value "$3"; }
           int()  { dotnet "$PKGTOOL" sfo_setentry "$SFO" "$1" --type integer --value "$2"; }
-          int  ATTRIBUTE 0
+          int ATTRIBUTE 0
           text CATEGORY 4 ac
           text CONTENT_ID 48 "$CONTENT_ID"
           text CONTENT_VER 8 01.00
           text FORMAT 4 obs
-          int  IRO_TAG 2
+          int IRO_TAG 2
           text TITLE 128 "$TITLE"
           text TITLE_ID 12 "$TITLE_ID"
           text VERSION 8 01.00
           dotnet "$PKGTOOL" sfo_listentries "$SFO"
 
-      - name: Verify input files
+      - name: Verify theme files and console limits
         run: |
           set -euo pipefail
           for f in sce_sys/param.sfo sce_sys/icon0.png theme.xml texture/preview.png \
                    scene/background.raf/index.xml scene/background.raf/plane.mdx \
                    scene/background.raf/00.dds scene/background.raf/bg.dds \
                    scene/background.raf/fire.mdx sound/se_cursor.vag \
-                   sound/se_decide.vag sound/se_cancel.vag; do
+                   sound/se_decide.vag sound/se_cancel.vag sound/bgm_home.at9; do
             test -s "theme/$f" || { echo "::error::Missing or empty: theme/$f"; exit 1; }
           done
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          raf = Path("theme/scene/background.raf")
+          scene = ET.parse(raf / "index.xml").getroot()
+          actors = len(scene.findall(".//actor"))
+          dds = list(raf.glob("*.dds"))
+          dds_bytes = sum(p.stat().st_size for p in dds)
+          assert actors <= 48, f"RAF has {actors} actors (maximum 48)"
+          assert len(dds) <= 48, f"RAF has {len(dds)} DDS textures (maximum 48)"
+          assert dds_bytes <= 6 * 1024 * 1024, f"RAF DDS payload is {dds_bytes} bytes"
+          assert (Path("theme/sound/bgm_home.at9").stat().st_size <= 2 * 1024 * 1024)
+          xml = ET.parse("theme/theme.xml").getroot()
+          assert xml.findtext("homebgm-enable") == "True"
+          print(f"RAF validation: {actors} actors, {len(dds)} DDS, {dds_bytes} bytes")
+          PY
           ls -lhR theme/
 
       - name: Build and validate PKG
@@ -304,13 +251,16 @@ jobs:
           if grep -q "^\[ERROR\]" validate.log; then
             echo "::error::PKG validation failed"; exit 1
           fi
-          # Theme tag (big-endian 2) at header offset 0x98
           test "$(od -An -tx1 -j 152 -N 4 "$PKG" | tr -d ' \n')" = "00000002"
           ls -lh out/
 
-      - name: Upload PKG
+      - name: Upload PKG and build reports
         uses: actions/upload-artifact@v4
         with:
           name: RDR2-Campfire-Theme-PKG
-          path: out/*.pkg
+          path: |
+            out/*.pkg
+            build.log
+            validate.log
           if-no-files-found: error
+          retention-days: 30
