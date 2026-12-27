@@ -5,10 +5,63 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          mkdir -p theme
-          cp 1/*.png 2/*.png 3/*.png 4/*.png theme/
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick ffmpeg sox dotnet-sdk-8.0 git
+          git clone https://github.com /tmp/LibOrbisPkg
+          dotnet build /tmp/LibOrbisPkg/PkgTool/PkgTool.csproj -c Release -o /tmp/pkgtool
+
+      - name: Prepare theme files
+        run: |
+          mkdir -p theme/sce_sys theme/texture theme/sound
+          
+          # Pak jouw eerste plaatje als achtergrond en icoon
+          first_img=$(find 1 2 3 4 -name "*.png" | sort | head -n 1)
+          convert "$first_img" -resize 1920x1080! theme/texture/home_bg.png
+          convert "$first_img" -resize 740x416! theme/texture/preview.png
+          convert "$first_img" -resize 512x512! theme/sce_sys/icon0.png
+
+          # Genereer jouw kampvuur- en menugeluiden
+          ffmpeg -f lavfi -i "anoisesrc=d=15:c=brown:r=48000:a=0.15" -af "lowpass=f=400,tremolo=f=4:d=0.4" -ac 2 theme/sound/bgm_home.wav
+          sox -n -r 48000 -c 1 theme/sound/snd_cursor.wav synth 0.04 sine 600 fade 0 0.04 0.03
+          sox -n -r 48000 -c 1 theme/sound/snd_decide.wav synth 0.08 sine 800:1100 fade 0 0.08 0.05
+          sox -n -r 48000 -c 1 theme/sound/snd_cancel.wav synth 0.08 sine 700:400 fade 0 0.08 0.05
+
+          # Maak theme.xml en param.sfo
+          cat << 'EOF' > theme/theme.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <theme format-version="01.00">
+            <property>
+              <content-ver>01.00</content-ver>
+              <title-name>RDR2 Campfire Theme</title-name>
+              <provider-name>Custom</provider-name>
+              <home-bg-file-path>texture/home_bg.png</home-bg-file-path>
+              <preview-file-path>texture/preview.png</preview-file-path>
+              <font-color>FFFFFFFF</font-color>
+              <font-shadow>true</font-shadow>
+              <system-color>red</system-color>
+            </property>
+          </theme>
+          EOF
+
+          dotnet /tmp/pkgtool/PkgTool.dll sfo_new theme/sce_sys/param.sfo
+          dotnet /tmp/pkgtool/PkgTool.dll sfo_setentry theme/sce_sys/param.sfo CATEGORY --type Utf8 --value gd
+          dotnet /tmp/pkgtool/PkgTool.dll sfo_setentry theme/sce_sys/param.sfo CONTENT_ID --type Utf8 --value UP9000-RDR2CAMPF_00-CUSTOMTHEME00001
+          dotnet /tmp/pkgtool/PkgTool.dll sfo_setentry theme/sce_sys/param.sfo TITLE --type Utf8 --value "RDR2 Campfire Theme"
+          dotnet /tmp/pkgtool/PkgTool.dll sfo_setentry theme/sce_sys/param.sfo VERSION --type Utf8 --value 01.00
+
+          # Bouw het echte .pkg bestand
+          dotnet /tmp/pkgtool/PkgTool.dll gp4_new project.gp4 --content-id UP9000-RDR2CAMPF_00-CUSTOMTHEME00001 --volume-type pkg_ps4_theme
+          dotnet /tmp/pkgtool/PkgTool.dll gp4_add project.gp4 theme/sce_sys/param.sfo sce_sys/param.sfo
+          dotnet /tmp/pkgtool/PkgTool.dll gp4_add project.gp4 theme/sce_sys/icon0.png sce_sys/icon0.png
+          dotnet /tmp/pkgtool/PkgTool.dll gp4_add project.gp4 theme/theme.xml theme.xml
+          dotnet /tmp/pkgtool/PkgTool.dll gp4_add project.gp4 theme/texture/home_bg.png texture/home_bg.png
+          dotnet /tmp/pkgtool/PkgTool.dll gp4_add project.gp4 theme/texture/preview.png texture/preview.png
+          dotnet /tmp/pkgtool/PkgTool.dll pkg_build project.gp4 RDR2-Campfire-Theme.pkg
+
       - uses: actions/upload-artifact@v4
         with:
-          name: mijn-thema
-          path: theme/
+          name: RDR2-Campfire-Theme-PKG
+          path: RDR2-Campfire-Theme.pkg
