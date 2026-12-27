@@ -195,6 +195,11 @@ jobs:
           test -n "$PKGTOOL"
           echo "PKGTOOL=$PKGTOOL" >> "$GITHUB_ENV"
 
+      - name: Test RAF actor counting
+        run: |
+          set -euo pipefail
+          python3 tools/test_raf_actor_count.py
+
       - name: Generate images, RAF scene, sounds and GP4
         run: |
           set -euo pipefail
