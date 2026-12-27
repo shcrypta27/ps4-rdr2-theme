@@ -237,7 +237,10 @@ jobs:
           from pathlib import Path
           raf = Path("theme/scene/background.raf")
           scene = ET.parse(raf / "index.xml").getroot()
-          actors = len(scene.findall(".//actor"))
+          # Count declared RAF actors only. <sequence> contains <actor>
+          # transition commands which reference actors and must not be counted
+          # as additional declarations.
+          actors = len(scene.findall("./actor"))
           dds = list(raf.glob("*.dds"))
           dds_bytes = sum(p.stat().st_size for p in dds)
           assert actors <= 48, f"RAF has {actors} actors (maximum 48)"
