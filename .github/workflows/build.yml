@@ -7,16 +7,14 @@ permissions:
   contents: read
 
 env:
-  CONTENT_ID: UP9000-CUSA00000_00-RDR2CAMPFIRE0001
+  CONTENT_ID: UP9000-CUSA00000_00-RDR2CAMPFIRE0002
   TITLE_ID: CUSA00000
   TITLE: RDR2 Campfire Theme
   LIBORBIS_COMMIT: 643477263b2644e0803e0f58b8726ea4e3f3b7d4
   # MIT-licensed encoders for DDS, RAF scene, plane model and VAG
   THEME_LIB_COMMIT: aa595aa6cda8e906c7f21086b829a6b23223784e
-  # Console limits: at most 48 frames AND 6 MiB of .dds (640x360 fits 48)
+  # Console limits: at most 48 actors AND 6 MiB in scene/background.raf
   ANIM_FRAMES: "45"
-  ANIM_WIDTH: "640"
-  ANIM_HEIGHT: "360"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
 
@@ -85,7 +83,7 @@ jobs:
           set -euo pipefail
           rm -rf theme out
           python3 - << 'EOF'
-          import glob, sys, time
+          import glob, struct, sys, time
           from pathlib import Path
           from PIL import Image, ImageOps
           import os
@@ -115,26 +113,69 @@ jobs:
           from app import dxt1, mdx, raf, vag
 
           # ---- animated background (scene/background.raf) ----
-          count = min(int(os.environ["ANIM_FRAMES"]), len(frames))
-          size = (int(os.environ["ANIM_WIDTH"]), int(os.environ["ANIM_HEIGHT"]))
-          chosen = [frames[i * len(frames) // count] for i in range(count)]
+          # Only fire and smoke move: one static 1280x720 layer plus a moving
+          # region on top, both at the full resolution of the source frames.
+          W, H = 1280, 720
+          X0, Y0, X1, Y1 = 496, 0, 880, 576
+          count = min(int(os.environ["ANIM_FRAMES"]), len(frames), 47)
           wait = round(len(frames) * 0.06 / count, 3)   # keep the GIF's speed
           raf_dir = Path("theme/scene/background.raf")
           raf_dir.mkdir(parents=True, exist_ok=True)
-          names, total = [], 0
-          for i, f in enumerate(chosen):
-              img = ImageOps.fit(Image.open(f).convert("RGB"), size, Image.Resampling.LANCZOS)
-              blob = dxt1.encode_dds(np.array(img.convert("RGBA")))
+          full = np.stack([np.array(ImageOps.fit(Image.open(f).convert("RGB"), (W, H),
+                           Image.Resampling.LANCZOS)) for f in frames])
+          still = np.median(full, axis=0).astype(np.uint8)
+
+          def dds(rgb, name):
+              blob = dxt1.encode_dds(np.array(Image.fromarray(rgb).convert("RGBA")))
+              (raf_dir / name).write_bytes(blob)
+              return len(blob)
+
+          total = dds(still, "bg.dds")
+          # Soft edge (32 px) so the moving region has no visible seam
+          yy, xx = np.mgrid[0:Y1 - Y0, 0:X1 - X0]
+          edge = np.minimum(np.minimum(xx, X1 - X0 - 1 - xx), Y1 - Y0 - 1 - yy)
+          mask = np.clip(edge / 32, 0, 1)[..., None]
+          names = []
+          for i in range(count):
+              part = full[i * len(frames) // count, Y0:Y1, X0:X1]
+              mix = part * mask + still[Y0:Y1, X0:X1] * (1 - mask)
               names.append(f"{i:02d}.dds")
-              (raf_dir / names[-1]).write_bytes(blob)
-              total += len(blob)
-          if count > 48 or total > 6 * 1024 * 1024:
-              sys.exit(f"Animation too big: {count} frames, {total} bytes")
+              total += dds(np.rint(mix).astype(np.uint8), names[-1])
+          if total > 6 * 1024 * 1024:
+              sys.exit(f"Animation too big: {total} bytes, lower ANIM_FRAMES")
+
           half_w, half_h = raf.plane_half_size()
           (raf_dir / "plane.mdx").write_bytes(
-              mdx.quad_model(node_name=raf.MODEL_ID, half_w=half_w, half_h=half_h))
-          (raf_dir / "index.xml").write_text(
-              raf.build_scene(names, wait), encoding="utf-8", newline="\n")
+              mdx.quad_model(node_name="plane", half_w=half_w, half_h=half_h))
+
+          def region_arrays(hw, hh, depth, uv):
+              left, right = (-hw + 2 * hw * x / W for x in (X0, X1))
+              top, bottom = (hh - 2 * hh * y / H for y in (Y0, Y1))
+              verts = b"".join([
+                  mdx.vertex(left, depth, top, 0, 0), mdx.vertex(left, depth, bottom, 0, 1),
+                  mdx.vertex(right, depth, bottom, 1, 1), mdx.vertex(right, depth, top, 1, 0)])
+              return mdx.Record(mdx.TAG_ARRAYS, "arrays-0",
+                                payload=struct.pack("<HHII", 0x23, 0x490, 14, 4) + verts)
+
+          mdx.quad_arrays = region_arrays
+          (raf_dir / "fire.mdx").write_bytes(
+              mdx.quad_model(node_name="fire", half_w=half_w, half_h=half_h))
+
+          scene = raf.build_scene(names, wait)
+          for i in range(count):   # frames go on the region, just in front
+              old = f'model="plane" material="f{i:02d}"'
+              alpha = 1 if i == 0 else 0
+              line = f'{old} color="1 1 1 {alpha}" position="0 0 9"'
+              assert line in scene
+              scene = scene.replace(line, line.replace(old, f'model="fire" material="f{i:02d}"')
+                                    .replace('"0 0 9"', '"0 0 9.05"'))
+          scene = scene.replace('<model id="plane" file="plane.fbx"/>',
+              '<model id="plane" file="plane.fbx"/>\n\t<model id="fire" file="fire.fbx"/>\n'
+              '\t<material id="bg" effect="pure_texture">\n\t\t<texture file="bg.dds"/>\n\t</material>')
+          scene = scene.replace('<actor id="f00" model=',
+              '<actor id="bg" model="plane" material="bg" color="1 1 1 1" position="0 0 9" '
+              'zsort="back_to_front"/>\n\t<actor id="f00" model=', 1)
+          (raf_dir / "index.xml").write_text(scene, encoding="utf-8", newline="\n")
           print(f"Animation: {count} frames, wait {wait}s, {total} bytes")
 
           # ---- menu sound effects (generated, so no copyrighted audio) ----
@@ -158,7 +199,12 @@ jobs:
           }
           Path("theme/sound").mkdir(parents=True, exist_ok=True)
           for name, pcm in sounds.items():
-              Path(f"theme/sound/{name}.vag").write_bytes(vag.encode(pcm, rate, name))
+              data = bytearray(vag.encode(pcm, rate, name))
+              # The PS4 expects HE-VAG. Its first five predictors equal classic
+              # VAG, so only the header differs: version and channel count.
+              data[4:8] = struct.pack(">I", 0x00020001)
+              data[0x1E] = 1
+              Path(f"theme/sound/{name}.vag").write_bytes(data)
 
           # ---- background music: only if you add sound/bgm_home.at9 to the repo ----
           bgm = Path("sound/bgm_home.at9")
@@ -236,7 +282,8 @@ jobs:
           set -euo pipefail
           for f in sce_sys/param.sfo sce_sys/icon0.png theme.xml texture/preview.png \
                    scene/background.raf/index.xml scene/background.raf/plane.mdx \
-                   scene/background.raf/00.dds sound/se_cursor.vag \
+                   scene/background.raf/00.dds scene/background.raf/bg.dds \
+                   scene/background.raf/fire.mdx sound/se_cursor.vag \
                    sound/se_decide.vag sound/se_cancel.vag; do
             test -s "theme/$f" || { echo "::error::Missing or empty: theme/$f"; exit 1; }
           done
