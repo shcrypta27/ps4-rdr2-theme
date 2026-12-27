@@ -36,28 +36,42 @@ jobs:
       - name: Install audio preparation dependencies
         run: python -m pip install --disable-pip-version-check numpy
 
-      - name: Locate ATRAC9 encoder
+      - name: Download and locate Sony ATRAC9 command-line encoder
         run: |
           $ErrorActionPreference = "Stop"
-          # at9tool.exe is Sony's command-line codec. The ATRACTool GUI
-          # release is not guaranteed to redistribute this separate binary.
-          $tool = Join-Path $env:GITHUB_WORKSPACE "tools\at9tool.exe"
-          if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
-            throw @"
-          Missing tools/at9tool.exe.
-          Add the genuine Sony ATRAC9 command-line encoder as:
-            tools/at9tool.exe
-          Then commit it to the repository (or make it available as a checked-out
-          private dependency). Do not rename a WAV or ATRACTool GUI executable.
-          The previous workflow downloaded an archive that did not contain this file.
-          "@
+          $toolsDir = Join-Path $env:GITHUB_WORKSPACE "tools"
+          $vendorDir = Join-Path $env:RUNNER_TEMP "ps4-at9tool"
+          $archive = Join-Path $env:RUNNER_TEMP "PS4_at9tool.zip"
+          New-Item -ItemType Directory -Force -Path $toolsDir, $vendorDir | Out-Null
+
+          # RareWares lists this archive specifically as the PS4 ATRAC9
+          # command-line encoder (PS4_at9tool.zip), not the ATRACTool GUI.
+          $url = "https://rarewares.org/rrw/files/others/PS4_at9tool.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRedirection 10
+          if (-not (Test-Path $archive) -or (Get-Item $archive).Length -lt 4096) {
+            throw "The PS4 ATRAC9 encoder archive download is missing or unexpectedly small."
           }
+          Expand-Archive -LiteralPath $archive -DestinationPath $vendorDir -Force
+
+          # The archive's directory layout can vary; locate the executable
+          # recursively and retain adjacent runtime DLLs in its original folder.
+          $matches = @(Get-ChildItem -LiteralPath $vendorDir -Filter "at9tool.exe" -File -Recurse)
+          if ($matches.Count -ne 1) {
+            $listing = (Get-ChildItem -LiteralPath $vendorDir -Recurse -File | Select-Object -ExpandProperty FullName) -join "`n"
+            throw "Expected exactly one at9tool.exe in PS4_at9tool.zip; found $($matches.Count). Extracted files:`n$listing"
+          }
+          $tool = $matches[0].FullName
           if ((Get-Item -LiteralPath $tool).Length -lt 4096) {
-            throw "tools/at9tool.exe is unexpectedly small; refusing to run an invalid encoder."
+            throw "Downloaded at9tool.exe is unexpectedly small; refusing to run it."
+          }
+          $signature = [System.IO.File]::ReadAllBytes($tool)[0..1]
+          if ($signature[0] -ne 0x4D -or $signature[1] -ne 0x5A) {
+            throw "Downloaded at9tool.exe does not have a Windows PE (MZ) signature."
           }
           "AT9TOOL=$tool" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "AT9TOOL_DIR=$env:GITHUB_WORKSPACE\tools" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Found ATRAC9 encoder at tools/at9tool.exe"
+          "AT9TOOL_DIR=$([System.IO.Path]::GetDirectoryName($tool))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Located Sony ATRAC9 encoder: $tool"
+          Get-ChildItem -LiteralPath $vendorDir -Recurse -File | Select-Object FullName, Length
 
       - name: Convert and validate fireplace audio
         run: |
