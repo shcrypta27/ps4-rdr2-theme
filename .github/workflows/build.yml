@@ -13,7 +13,8 @@ jobs:
       - name: Build PKG
         run: |
           pip install pillow
-          git clone https://github.com /tmp/LibOrbisPkg
+          REPO="maxton/LibOrbisPkg.git"
+          git clone "https://github.com{REPO}" /tmp/LibOrbisPkg
           dotnet build /tmp/LibOrbisPkg/PkgTool/PkgTool.csproj -c Release -o /tmp/pkgtool
 
           mkdir -p theme/sce_sys theme/texture
