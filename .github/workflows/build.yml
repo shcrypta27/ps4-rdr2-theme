@@ -284,11 +284,17 @@ jobs:
           # Confirm the required music is present before asset generation.
           test -s sound/bgm_home.at9
 
+          # build_assets.py reads the music from theme/sound/, so stage it
+          # after the clean and before the builder runs.
           rm -rf theme out
+          mkdir -p theme/sound
+          cp sound/bgm_home.at9 theme/sound/bgm_home.at9
           python3 tools/build_assets.py
 
           test -s theme/theme.gp4
           test -s theme/scene/background.raf/index.xml
+          cmp sound/bgm_home.at9 theme/sound/bgm_home.at9
+          grep -qF 'targ_path="sound/bgm_home.at9"' theme/theme.gp4
 
       - name: Create param.sfo
         run: |
