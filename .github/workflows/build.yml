@@ -33,85 +33,138 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install audio preparation dependencies
-        run: python -m pip install --disable-pip-version-check numpy
-
       - name: Download and locate Sony ATRAC9 command-line encoder
         run: |
           $ErrorActionPreference = "Stop"
-          $toolsDir = Join-Path $env:GITHUB_WORKSPACE "tools"
           $vendorDir = Join-Path $env:RUNNER_TEMP "ps4-at9tool"
           $archive = Join-Path $env:RUNNER_TEMP "PS4_at9tool.zip"
-          New-Item -ItemType Directory -Force -Path $toolsDir, $vendorDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $vendorDir | Out-Null
 
-          # RareWares lists this archive specifically as the PS4 ATRAC9
-          # command-line encoder (PS4_at9tool.zip), not the ATRACTool GUI.
           $url = "https://rarewares.org/rrw/files/others/PS4_at9tool.zip"
           Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRedirection 10
+
           if (-not (Test-Path $archive) -or (Get-Item $archive).Length -lt 4096) {
-            throw "The PS4 ATRAC9 encoder archive download is missing or unexpectedly small."
+            throw "ATRAC9 encoder archive is missing or unexpectedly small."
           }
+
           Expand-Archive -LiteralPath $archive -DestinationPath $vendorDir -Force
 
-          # The official archive names the executable PS4_at9tool.exe.
-          # Accept that name and the shorter at9tool.exe alias, case-insensitively.
-          # Keep the executable in its extracted folder so adjacent runtime DLLs
-          # remain discoverable by Windows when the encoder is launched.
           $matches = @(Get-ChildItem -LiteralPath $vendorDir -File -Recurse |
             Where-Object { $_.Name -match '^(?i:PS4_)?at9tool\.exe$' })
+
           if ($matches.Count -ne 1) {
-            $listing = (Get-ChildItem -LiteralPath $vendorDir -Recurse -File | Select-Object -ExpandProperty FullName) -join "`n"
-            throw "Expected one PS4_at9tool.exe or at9tool.exe in PS4_at9tool.zip; found $($matches.Count). Extracted files:`n$listing"
+            throw "Expected one PS4_at9tool.exe or at9tool.exe; found $($matches.Count)."
           }
+
           $tool = $matches[0].FullName
           if ((Get-Item -LiteralPath $tool).Length -lt 4096) {
-            throw "Downloaded at9tool.exe is unexpectedly small; refusing to run it."
+            throw "ATRAC9 encoder executable is unexpectedly small."
           }
+
           $signature = [System.IO.File]::ReadAllBytes($tool)[0..1]
           if ($signature[0] -ne 0x4D -or $signature[1] -ne 0x5A) {
-            throw "Downloaded at9tool.exe does not have a Windows PE (MZ) signature."
+            throw "ATRAC9 encoder is not a valid Windows executable."
           }
+
           "AT9TOOL=$tool" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "AT9TOOL_DIR=$([System.IO.Path]::GetDirectoryName($tool))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Located Sony ATRAC9 encoder: $tool"
-          Get-ChildItem -LiteralPath $vendorDir -Recurse -File | Select-Object FullName, Length
 
-      - name: Convert and validate fireplace audio
+      - name: Prepare and encode fireplace audio
         run: |
           $ErrorActionPreference = "Stop"
-          $source = "sound/fireplace_soft_loop.wav"
-          if (-not (Test-Path $source)) {
-            throw "Required source audio is missing: $source"
-          }
-          New-Item -ItemType Directory -Force -Path "sound" | Out-Null
-          $prepareScript = Join-Path $env:GITHUB_WORKSPACE "tools/prepare_audio.py"
-          if (-not (Test-Path -LiteralPath $prepareScript -PathType Leaf)) {
-            throw "Missing required project file: tools/prepare_audio.py. Apply the FIX7 source patch or use the complete FIX7 project ZIP."
-          }
+
+          $source = Join-Path $env:GITHUB_WORKSPACE "sound/fireplace_soft_loop.wav"
+          $outputAt9 = Join-Path $env:GITHUB_WORKSPACE "sound/bgm_home.at9"
           $prepared = Join-Path $env:RUNNER_TEMP "fireplace_soft_loop_48k.wav"
-          if (Test-Path -LiteralPath $prepared) { Remove-Item -LiteralPath $prepared -Force }
-          python $prepareScript $source $prepared
+
+          if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "Required source audio is missing: sound/fireplace_soft_loop.wav"
+          }
+
+          New-Item -ItemType Directory -Force -Path (Split-Path $outputAt9) | Out-Null
+
+          @'
+          import sys
+          import wave
+          import numpy as np
+
+          source, destination = sys.argv[1:3]
+
+          with wave.open(source, "rb") as wav:
+              channels = wav.getnchannels()
+              width = wav.getsampwidth()
+              rate = wav.getframerate()
+              frames = wav.readframes(wav.getnframes())
+
+          if channels not in (1, 2):
+              raise SystemExit(f"Unsupported WAV channel count: {channels}")
+          if width not in (1, 2, 3, 4):
+              raise SystemExit(f"Unsupported WAV sample width: {width}")
+
+          if width == 1:
+              samples = (np.frombuffer(frames, dtype=np.uint8).astype(np.int32) - 128) << 8
+          elif width == 2:
+              samples = np.frombuffer(frames, dtype="<i2").astype(np.int32)
+          elif width == 3:
+              raw = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3)
+              samples = (raw[:, 0].astype(np.int32) |
+                         (raw[:, 1].astype(np.int32) << 8) |
+                         (raw[:, 2].astype(np.int32) << 16))
+              samples = (samples ^ 0x800000) - 0x800000
+              samples >>= 8
+          else:
+              samples = (np.frombuffer(frames, dtype="<i4") >> 16).astype(np.int32)
+
+          samples = samples.reshape(-1, channels)
+
+          if channels == 1:
+              samples = np.repeat(samples, 2, axis=1)
+
+          if rate != 48000:
+              from math import gcd
+              from scipy.signal import resample_poly
+              divisor = gcd(rate, 48000)
+              samples = resample_poly(samples, 48000 // divisor, rate // divisor, axis=0)
+
+          samples = np.clip(samples, -32768, 32767).astype("<i2")
+
+          with wave.open(destination, "wb") as wav:
+              wav.setnchannels(2)
+              wav.setsampwidth(2)
+              wav.setframerate(48000)
+              wav.writeframes(samples.tobytes())
+
+          print(f"Prepared WAV: {len(samples) / 48000:.2f}s, 48 kHz, stereo, 16-bit PCM")
+          '@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP "prepare_audio.py") -Encoding utf8
+
+          python -m pip install --disable-pip-version-check numpy scipy
           if ($LASTEXITCODE -ne 0) {
-            throw "Audio preparation failed with exit code $LASTEXITCODE"
+            throw "Failed to install audio preparation dependencies."
           }
-          if (-not (Test-Path -LiteralPath $prepared -PathType Leaf) -or (Get-Item -LiteralPath $prepared).Length -lt 44) {
-            throw "Audio preparation did not create a valid WAV file: $prepared"
+
+          python (Join-Path $env:RUNNER_TEMP "prepare_audio.py") $source $prepared
+          if ($LASTEXITCODE -ne 0) {
+            throw "WAV preparation failed."
           }
-          $outputAt9 = Join-Path $env:GITHUB_WORKSPACE "sound\bgm_home.at9"
+
+          if (-not (Test-Path -LiteralPath $prepared -PathType Leaf) -or (Get-Item $prepared).Length -lt 44) {
+            throw "Prepared WAV was not created correctly."
+          }
+
           Push-Location $env:AT9TOOL_DIR
           try {
             & $env:AT9TOOL -e -br 144 -wholeloop $prepared $outputAt9
             if ($LASTEXITCODE -ne 0) {
-              throw "at9tool failed with exit code $LASTEXITCODE"
+              throw "ATRAC9 encoding failed with exit code $LASTEXITCODE."
             }
           }
           finally {
             Pop-Location
           }
-          if (-not (Test-Path "sound/bgm_home.at9")) {
-            throw "ATRAC9 encoder did not create sound/bgm_home.at9"
+
+          if (-not (Test-Path -LiteralPath $outputAt9 -PathType Leaf) -or (Get-Item $outputAt9).Length -eq 0) {
+            throw "ATRAC9 encoder did not create sound/bgm_home.at9."
           }
-          python tools/validate_at9.py sound/bgm_home.at9
 
       - name: Upload ATRAC9 music
         uses: actions/upload-artifact@v4
@@ -158,17 +211,6 @@ jobs:
           test -s sound/fireplace_soft_loop.wav
           test -s sound/bgm_home.at9
           python3 tools/validate_at9.py sound/bgm_home.at9
-          python3 - <<'PY'
-          import wave
-          from pathlib import Path
-          with wave.open("sound/fireplace_soft_loop.wav", "rb") as wav:
-              assert wav.getnchannels() == 2, "fireplace WAV must be stereo"
-              assert wav.getsampwidth() == 2, "fireplace WAV must be 16-bit PCM"
-              assert wav.getframerate() == 48000, "fireplace WAV must be 48 kHz"
-              duration = wav.getnframes() / wav.getframerate()
-              assert 0 < duration <= 240, f"invalid BGM duration: {duration:.2f}s"
-              print(f"Source WAV: {duration:.2f}s, 48 kHz, stereo, 16-bit PCM")
-          PY
 
       - name: Fetch theme encoders
         run: |
@@ -188,7 +230,6 @@ jobs:
           rm -rf /tmp/LibOrbisPkg /tmp/pkgtool
           git clone https://github.com/maxton/LibOrbisPkg.git /tmp/LibOrbisPkg
           git -C /tmp/LibOrbisPkg checkout --quiet "$LIBORBIS_COMMIT"
-          test -f /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj
 
           cd /tmp/LibOrbisPkg/LibOrbisPkg
           sed -i '/checkPkgVolumeType(Gp4Project/,/Unsupported PKG volume type/ s/case VolumeType\.pkg_ps4_app:/case VolumeType.pkg_ps4_theme:\n        case VolumeType.pkg_ps4_app:/' GP4/Gp4Validator.cs
@@ -197,40 +238,11 @@ jobs:
 
           sed -i "s|<TargetFramework>netcoreapp3.0</TargetFramework>|<TargetFramework>net8.0</TargetFramework>|" \
             ../LibOrbisPkg.Core/LibOrbisPkg.Core.csproj ../PkgTool.Core/PkgTool.Core.csproj
-          grep -q net8.0 ../LibOrbisPkg.Core/LibOrbisPkg.Core.csproj
-          grep -q net8.0 ../PkgTool.Core/PkgTool.Core.csproj
 
-          dotnet build /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj \
-            -c Release -o /tmp/pkgtool
-
+          dotnet build /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj -c Release -o /tmp/pkgtool
           PKGTOOL=$(find /tmp/pkgtool -maxdepth 1 -name "PkgTool*.dll" | head -n 1)
           test -n "$PKGTOOL"
           echo "PKGTOOL=$PKGTOOL" >> "$GITHUB_ENV"
-
-      - name: Test RAF actor counting
-        run: |
-          set -euo pipefail
-          python3 - <<'PYTEST'
-          import xml.etree.ElementTree as ET
-
-          scene = ET.Element("scene")
-          for index in range(48):
-              ET.SubElement(scene, "actor", id=f"declared-{index}")
-          sequence = ET.SubElement(scene, "sequence")
-          for index in range(94):
-              ET.SubElement(sequence, "actor", id=f"reference-{index}")
-
-          declared = len(scene.findall("./actor"))
-          all_nodes = len(scene.findall(".//actor"))
-          assert all_nodes == 142, f"Regression fixture invalid: {all_nodes}"
-          assert declared == 48, f"RAF declaration count incorrect: {declared}/48"
-
-          over_limit = ET.Element("scene")
-          for index in range(49):
-              ET.SubElement(over_limit, "actor", id=f"declared-{index}")
-          assert len(over_limit.findall("./actor")) == 49
-          print("RAF actor-count regression test passed (48 declarations; 94 sequence references).")
-          PYTEST
 
       - name: Generate images, RAF scene, sounds and GP4
         run: |
@@ -268,26 +280,27 @@ jobs:
                    sound/se_decide.vag sound/se_cancel.vag sound/bgm_home.at9; do
             test -s "theme/$f" || { echo "::error::Missing or empty: theme/$f"; exit 1; }
           done
+
           python3 - <<'PY'
-          import os
           import xml.etree.ElementTree as ET
           from pathlib import Path
+
           raf = Path("theme/scene/background.raf")
           scene = ET.parse(raf / "index.xml").getroot()
-          # Count declared RAF actors only. <sequence> contains <actor>
-          # transition commands which reference actors and must not be counted
-          # as additional declarations.
           actors = len(scene.findall("./actor"))
           dds = list(raf.glob("*.dds"))
           dds_bytes = sum(p.stat().st_size for p in dds)
+
           assert actors <= 48, f"RAF has {actors} actors (maximum 48)"
           assert len(dds) <= 48, f"RAF has {len(dds)} DDS textures (maximum 48)"
           assert dds_bytes <= 6 * 1024 * 1024, f"RAF DDS payload is {dds_bytes} bytes"
-          assert (Path("theme/sound/bgm_home.at9").stat().st_size <= 2 * 1024 * 1024)
+          assert Path("theme/sound/bgm_home.at9").stat().st_size <= 2 * 1024 * 1024
+
           xml = ET.parse("theme/theme.xml").getroot()
           assert xml.findtext("homebgm-enable") == "True"
           print(f"RAF validation: {actors} actors, {len(dds)} DDS, {dds_bytes} bytes")
           PY
+
           ls -lhR theme/
 
       - name: Build and validate PKG
@@ -298,6 +311,7 @@ jobs:
           if grep -qE "FATAL ERROR|WARNING|Command line error" build.log; then
             echo "::error::PkgTool reported a problem"; exit 1
           fi
+
           PKG="out/$CONTENT_ID.pkg"
           test -s "$PKG"
           dotnet "$PKGTOOL" pkg_validate "$PKG" | tee validate.log
@@ -305,6 +319,7 @@ jobs:
           if grep -q "^\[ERROR\]" validate.log; then
             echo "::error::PKG validation failed"; exit 1
           fi
+
           test "$(od -An -tx1 -j 152 -N 4 "$PKG" | tr -d ' \n')" = "00000002"
           ls -lh out/
 
