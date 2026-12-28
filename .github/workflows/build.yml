@@ -1,0 +1,320 @@
+name: Build PS4 RDR2 Theme PKG
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CONTENT_ID: UP9000-CUSA00000_00-RDR2CAMPFIRE0002
+  TITLE_ID: CUSA00000
+  TITLE: RDR2 Campfire Theme
+  LIBORBIS_COMMIT: 643477263b2644e0803e0f58b8726ea4e3f3b7d4
+  THEME_LIB_COMMIT: aa595aa6cda8e906c7f21086b829a6b23223784e
+  ANIM_FRAMES: "47"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  encode-audio:
+    name: Encode fireplace loop to ATRAC9
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install audio preparation dependencies
+        run: python -m pip install --disable-pip-version-check numpy
+
+      - name: Download and locate Sony ATRAC9 command-line encoder
+        run: |
+          $ErrorActionPreference = "Stop"
+          $toolsDir = Join-Path $env:GITHUB_WORKSPACE "tools"
+          $vendorDir = Join-Path $env:RUNNER_TEMP "ps4-at9tool"
+          $archive = Join-Path $env:RUNNER_TEMP "PS4_at9tool.zip"
+          New-Item -ItemType Directory -Force -Path $toolsDir, $vendorDir | Out-Null
+
+          # RareWares lists this archive specifically as the PS4 ATRAC9
+          # command-line encoder (PS4_at9tool.zip), not the ATRACTool GUI.
+          $url = "https://rarewares.org/rrw/files/others/PS4_at9tool.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRedirection 10
+          if (-not (Test-Path $archive) -or (Get-Item $archive).Length -lt 4096) {
+            throw "The PS4 ATRAC9 encoder archive download is missing or unexpectedly small."
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $vendorDir -Force
+
+          # The official archive names the executable PS4_at9tool.exe.
+          # Accept that name and the shorter at9tool.exe alias, case-insensitively.
+          # Keep the executable in its extracted folder so adjacent runtime DLLs
+          # remain discoverable by Windows when the encoder is launched.
+          $matches = @(Get-ChildItem -LiteralPath $vendorDir -File -Recurse |
+            Where-Object { $_.Name -match '^(?i:PS4_)?at9tool\.exe$' })
+          if ($matches.Count -ne 1) {
+            $listing = (Get-ChildItem -LiteralPath $vendorDir -Recurse -File | Select-Object -ExpandProperty FullName) -join "`n"
+            throw "Expected one PS4_at9tool.exe or at9tool.exe in PS4_at9tool.zip; found $($matches.Count). Extracted files:`n$listing"
+          }
+          $tool = $matches[0].FullName
+          if ((Get-Item -LiteralPath $tool).Length -lt 4096) {
+            throw "Downloaded at9tool.exe is unexpectedly small; refusing to run it."
+          }
+          $signature = [System.IO.File]::ReadAllBytes($tool)[0..1]
+          if ($signature[0] -ne 0x4D -or $signature[1] -ne 0x5A) {
+            throw "Downloaded at9tool.exe does not have a Windows PE (MZ) signature."
+          }
+          "AT9TOOL=$tool" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AT9TOOL_DIR=$([System.IO.Path]::GetDirectoryName($tool))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Located Sony ATRAC9 encoder: $tool"
+          Get-ChildItem -LiteralPath $vendorDir -Recurse -File | Select-Object FullName, Length
+
+      - name: Convert and validate fireplace audio
+        run: |
+          $ErrorActionPreference = "Stop"
+          $source = "sound/fireplace_soft_loop.wav"
+          if (-not (Test-Path $source)) {
+            throw "Required source audio is missing: $source"
+          }
+          New-Item -ItemType Directory -Force -Path "sound" | Out-Null
+          $prepareScript = Join-Path $env:GITHUB_WORKSPACE "tools/prepare_audio.py"
+          if (-not (Test-Path -LiteralPath $prepareScript -PathType Leaf)) {
+            throw "Missing required project file: tools/prepare_audio.py. Apply the FIX7 source patch or use the complete FIX7 project ZIP."
+          }
+          $prepared = Join-Path $env:RUNNER_TEMP "fireplace_soft_loop_48k.wav"
+          if (Test-Path -LiteralPath $prepared) { Remove-Item -LiteralPath $prepared -Force }
+          python $prepareScript $source $prepared
+          if ($LASTEXITCODE -ne 0) {
+            throw "Audio preparation failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path -LiteralPath $prepared -PathType Leaf) -or (Get-Item -LiteralPath $prepared).Length -lt 44) {
+            throw "Audio preparation did not create a valid WAV file: $prepared"
+          }
+          $outputAt9 = Join-Path $env:GITHUB_WORKSPACE "sound\bgm_home.at9"
+          Push-Location $env:AT9TOOL_DIR
+          try {
+            & $env:AT9TOOL -e -br 144 -wholeloop $prepared $outputAt9
+            if ($LASTEXITCODE -ne 0) {
+              throw "at9tool failed with exit code $LASTEXITCODE"
+            }
+          }
+          finally {
+            Pop-Location
+          }
+          if (-not (Test-Path "sound/bgm_home.at9")) {
+            throw "ATRAC9 encoder did not create sound/bgm_home.at9"
+          }
+          python tools/validate_at9.py sound/bgm_home.at9
+
+      - name: Upload ATRAC9 music
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdr2-campfire-bgm
+          path: sound/bgm_home.at9
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build and validate PS4 theme package
+    needs: encode-audio
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download ATRAC9 music
+        uses: actions/download-artifact@v4
+        with:
+          name: rdr2-campfire-bgm
+          path: sound
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --disable-pip-version-check pillow numpy
+
+      - name: Validate source assets and ATRAC9
+        run: |
+          set -euo pipefail
+          test -s sound/fireplace_soft_loop.wav
+          test -s sound/bgm_home.at9
+          python3 tools/validate_at9.py sound/bgm_home.at9
+          python3 - <<'PY'
+          import wave
+          from pathlib import Path
+          with wave.open("sound/fireplace_soft_loop.wav", "rb") as wav:
+              assert wav.getnchannels() == 2, "fireplace WAV must be stereo"
+              assert wav.getsampwidth() == 2, "fireplace WAV must be 16-bit PCM"
+              assert wav.getframerate() == 48000, "fireplace WAV must be 48 kHz"
+              duration = wav.getnframes() / wav.getframerate()
+              assert 0 < duration <= 240, f"invalid BGM duration: {duration:.2f}s"
+              print(f"Source WAV: {duration:.2f}s, 48 kHz, stereo, 16-bit PCM")
+          PY
+
+      - name: Fetch theme encoders
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/themelib
+          git clone https://github.com/czarsazevedo-gif/czar-ps4-theme-studio.git /tmp/themelib
+          git -C /tmp/themelib checkout --quiet "$THEME_LIB_COMMIT"
+          test -f /tmp/themelib/app/raf.py
+          test -f /tmp/themelib/app/dxt1.py
+          test -f /tmp/themelib/app/mdx.py
+          test -f /tmp/themelib/app/vag.py
+          echo "THEME_LIB=/tmp/themelib" >> "$GITHUB_ENV"
+
+      - name: Clone, patch and build PkgTool
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/LibOrbisPkg /tmp/pkgtool
+          git clone https://github.com/maxton/LibOrbisPkg.git /tmp/LibOrbisPkg
+          git -C /tmp/LibOrbisPkg checkout --quiet "$LIBORBIS_COMMIT"
+          test -f /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj
+
+          cd /tmp/LibOrbisPkg/LibOrbisPkg
+          sed -i '/checkPkgVolumeType(Gp4Project/,/Unsupported PKG volume type/ s/case VolumeType\.pkg_ps4_app:/case VolumeType.pkg_ps4_theme:\n        case VolumeType.pkg_ps4_app:/' GP4/Gp4Validator.cs
+          sed -i 's/iro_tag = IROTag\.None,/iro_tag = volType == GP4.VolumeType.pkg_ps4_theme ? IROTag.SS_THEME : IROTag.None,/' PKG/PkgBuilder.cs
+          test "$(git diff --numstat | wc -l)" -eq 2
+
+          sed -i "s|<TargetFramework>netcoreapp3.0</TargetFramework>|<TargetFramework>net8.0</TargetFramework>|" \
+            ../LibOrbisPkg.Core/LibOrbisPkg.Core.csproj ../PkgTool.Core/PkgTool.Core.csproj
+          grep -q net8.0 ../LibOrbisPkg.Core/LibOrbisPkg.Core.csproj
+          grep -q net8.0 ../PkgTool.Core/PkgTool.Core.csproj
+
+          dotnet build /tmp/LibOrbisPkg/PkgTool.Core/PkgTool.Core.csproj \
+            -c Release -o /tmp/pkgtool
+
+          PKGTOOL=$(find /tmp/pkgtool -maxdepth 1 -name "PkgTool*.dll" | head -n 1)
+          test -n "$PKGTOOL"
+          echo "PKGTOOL=$PKGTOOL" >> "$GITHUB_ENV"
+
+      - name: Test RAF actor counting
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTEST'
+          import xml.etree.ElementTree as ET
+
+          scene = ET.Element("scene")
+          for index in range(48):
+              ET.SubElement(scene, "actor", id=f"declared-{index}")
+          sequence = ET.SubElement(scene, "sequence")
+          for index in range(94):
+              ET.SubElement(sequence, "actor", id=f"reference-{index}")
+
+          declared = len(scene.findall("./actor"))
+          all_nodes = len(scene.findall(".//actor"))
+          assert all_nodes == 142, f"Regression fixture invalid: {all_nodes}"
+          assert declared == 48, f"RAF declaration count incorrect: {declared}/48"
+
+          over_limit = ET.Element("scene")
+          for index in range(49):
+              ET.SubElement(over_limit, "actor", id=f"declared-{index}")
+          assert len(over_limit.findall("./actor")) == 49
+          print("RAF actor-count regression test passed (48 declarations; 94 sequence references).")
+          PYTEST
+
+      - name: Generate images, RAF scene, sounds and GP4
+        run: |
+          set -euo pipefail
+          rm -rf theme out
+          python3 tools/build_assets.py
+          test -s theme/theme.gp4
+          test -s theme/scene/background.raf/index.xml
+
+      - name: Create param.sfo
+        run: |
+          set -euo pipefail
+          SFO=theme/sce_sys/param.sfo
+          dotnet "$PKGTOOL" sfo_new "$SFO"
+          text() { dotnet "$PKGTOOL" sfo_setentry "$SFO" "$1" --type utf8 --maxsize "$2" --value "$3"; }
+          int()  { dotnet "$PKGTOOL" sfo_setentry "$SFO" "$1" --type integer --value "$2"; }
+          int ATTRIBUTE 0
+          text CATEGORY 4 ac
+          text CONTENT_ID 48 "$CONTENT_ID"
+          text CONTENT_VER 8 01.00
+          text FORMAT 4 obs
+          int IRO_TAG 2
+          text TITLE 128 "$TITLE"
+          text TITLE_ID 12 "$TITLE_ID"
+          text VERSION 8 01.00
+          dotnet "$PKGTOOL" sfo_listentries "$SFO"
+
+      - name: Verify theme files and console limits
+        run: |
+          set -euo pipefail
+          for f in sce_sys/param.sfo sce_sys/icon0.png theme.xml texture/preview.png \
+                   scene/background.raf/index.xml scene/background.raf/plane.mdx \
+                   scene/background.raf/00.dds scene/background.raf/bg.dds \
+                   scene/background.raf/fire.mdx sound/se_cursor.vag \
+                   sound/se_decide.vag sound/se_cancel.vag sound/bgm_home.at9; do
+            test -s "theme/$f" || { echo "::error::Missing or empty: theme/$f"; exit 1; }
+          done
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          raf = Path("theme/scene/background.raf")
+          scene = ET.parse(raf / "index.xml").getroot()
+          # Count declared RAF actors only. <sequence> contains <actor>
+          # transition commands which reference actors and must not be counted
+          # as additional declarations.
+          actors = len(scene.findall("./actor"))
+          dds = list(raf.glob("*.dds"))
+          dds_bytes = sum(p.stat().st_size for p in dds)
+          assert actors <= 48, f"RAF has {actors} actors (maximum 48)"
+          assert len(dds) <= 48, f"RAF has {len(dds)} DDS textures (maximum 48)"
+          assert dds_bytes <= 6 * 1024 * 1024, f"RAF DDS payload is {dds_bytes} bytes"
+          assert (Path("theme/sound/bgm_home.at9").stat().st_size <= 2 * 1024 * 1024)
+          xml = ET.parse("theme/theme.xml").getroot()
+          assert xml.findtext("homebgm-enable") == "True"
+          print(f"RAF validation: {actors} actors, {len(dds)} DDS, {dds_bytes} bytes")
+          PY
+          ls -lhR theme/
+
+      - name: Build and validate PKG
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          dotnet "$PKGTOOL" pkg_build "$PWD/theme/theme.gp4" "$PWD/out" | tee build.log
+          if grep -qE "FATAL ERROR|WARNING|Command line error" build.log; then
+            echo "::error::PkgTool reported a problem"; exit 1
+          fi
+          PKG="out/$CONTENT_ID.pkg"
+          test -s "$PKG"
+          dotnet "$PKGTOOL" pkg_validate "$PKG" | tee validate.log
+          grep -q "^\[OK\]" validate.log
+          if grep -q "^\[ERROR\]" validate.log; then
+            echo "::error::PKG validation failed"; exit 1
+          fi
+          test "$(od -An -tx1 -j 152 -N 4 "$PKG" | tr -d ' \n')" = "00000002"
+          ls -lh out/
+
+      - name: Upload PKG and build reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: RDR2-Campfire-Theme-PKG
+          path: |
+            out/*.pkg
+            build.log
+            validate.log
+          if-no-files-found: error
+          retention-days: 30
