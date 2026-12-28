@@ -237,7 +237,7 @@ jobs:
 
       - name: Install Python dependencies
         run: python3 -m pip install --disable-pip-version-check pillow numpy
-
+        run: python3 -m pip install --disable-pip-version-check pillow numpy imageio-ffmpeg
       - name: Validate source assets and ATRAC9
         run: |
           set -euo pipefail
