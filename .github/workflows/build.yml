@@ -289,7 +289,7 @@ jobs:
           rm -rf theme out
           mkdir -p theme/sound
           cp sound/bgm_home.at9 theme/sound/bgm_home.at9
-          python3 tools/build_assets.py
+          python3 tools/theme_extras.py
 
           test -s theme/theme.gp4
           test -s theme/scene/background.raf/index.xml
