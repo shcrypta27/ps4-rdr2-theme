@@ -1,3 +1,4 @@
+```yaml
 name: Build PS4 RDR2 Theme PKG
 
 on:
@@ -166,6 +167,9 @@ jobs:
             throw "ATRAC9 encoder did not create sound/bgm_home.at9."
           }
 
+          Write-Host "ATRAC9 output successfully created:"
+          Get-Item $outputAt9 | Format-List FullName, Length
+
       - name: Upload ATRAC9 music
         uses: actions/upload-artifact@v4
         with:
@@ -191,6 +195,36 @@ jobs:
         with:
           name: rdr2-campfire-bgm
           path: sound
+
+      - name: Verify and locate downloaded ATRAC9 music
+        run: |
+          set -euo pipefail
+
+          mkdir -p sound
+
+          echo "Downloaded artifact contents:"
+          find . -type f -name "bgm_home.at9" -print
+
+          if [[ -s "sound/bgm_home.at9" ]]; then
+            echo "ATRAC9 music is already in the correct location."
+          else
+            candidate="$(find . -type f -name "bgm_home.at9" \
+              ! -path "./.git/*" -print -quit)"
+
+            if [[ -z "$candidate" ]]; then
+              echo "::error::Downloaded artifact does not contain bgm_home.at9"
+              echo "Sound directory:"
+              find sound -maxdepth 4 -type f -print || true
+              exit 1
+            fi
+
+            echo "Found ATRAC9 music at: $candidate"
+            cp "$candidate" sound/bgm_home.at9
+          fi
+
+          test -s sound/bgm_home.at9
+          echo "ATRAC9 music ready:"
+          ls -lh sound/bgm_home.at9
 
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
@@ -247,8 +281,13 @@ jobs:
       - name: Generate images, RAF scene, sounds and GP4
         run: |
           set -euo pipefail
+
+          # Confirm the required music is present before asset generation.
+          test -s sound/bgm_home.at9
+
           rm -rf theme out
           python3 tools/build_assets.py
+
           test -s theme/theme.gp4
           test -s theme/scene/background.raf/index.xml
 
@@ -333,3 +372,4 @@ jobs:
             validate.log
           if-no-files-found: error
           retention-days: 30
+```
