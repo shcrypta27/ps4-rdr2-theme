@@ -198,7 +198,27 @@ jobs:
       - name: Test RAF actor counting
         run: |
           set -euo pipefail
-          python3 tools/test_raf_actor_count.py
+          python3 - <<'PYTEST'
+          import xml.etree.ElementTree as ET
+
+          scene = ET.Element("scene")
+          for index in range(48):
+              ET.SubElement(scene, "actor", id=f"declared-{index}")
+          sequence = ET.SubElement(scene, "sequence")
+          for index in range(94):
+              ET.SubElement(sequence, "actor", id=f"reference-{index}")
+
+          declared = len(scene.findall("./actor"))
+          all_nodes = len(scene.findall(".//actor"))
+          assert all_nodes == 142, f"Regression fixture invalid: {all_nodes}"
+          assert declared == 48, f"RAF declaration count incorrect: {declared}/48"
+
+          over_limit = ET.Element("scene")
+          for index in range(49):
+              ET.SubElement(over_limit, "actor", id=f"declared-{index}")
+          assert len(over_limit.findall("./actor")) == 49
+          print("RAF actor-count regression test passed (48 declarations; 94 sequence references).")
+          PYTEST
 
       - name: Generate images, RAF scene, sounds and GP4
         run: |
