@@ -1,4 +1,3 @@
-```yaml
 name: Build PS4 RDR2 Theme PKG
 
 on:
@@ -372,4 +371,3 @@ jobs:
             validate.log
           if-no-files-found: error
           retention-days: 30
-```
